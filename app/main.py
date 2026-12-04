@@ -27,7 +27,6 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS: Configurable from environment, defaults to open for dashboard integration
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -118,11 +117,6 @@ def get_service_config():
     return MODEL_CONFIG
 
 
-# ---------------------------------------------------------------------------
-# Model 3 — /rul  Endpoint
-# Appended without modifying any existing endpoint above.
-# ---------------------------------------------------------------------------
-
 from app.rul_model import rul_registry
 from app.schemas import RULPredictionOutput, SubsystemRULDetail  # noqa: F811 (re-import safe)
 
@@ -143,11 +137,9 @@ def predict_rul(payload: SensorReadingInput, daily_hours: float = 8.0):
     try:
         reading_dict = payload.model_dump()
 
-        # Step 1 — Model 1 + 2 (reuses same persistent engine as /predict)
         ml_engine = engine_registry.get_or_create(payload.pump_id)
         pred = ml_engine.process_reading(reading_dict)
 
-        # Step 2 — Model 3: only blend ML risk after warm-up is complete
         ml_ready = pred.get("buffer_ready", False) is True
         rul_engine = rul_registry.get_or_create(
             payload.pump_id,
@@ -156,7 +148,6 @@ def predict_rul(payload: SensorReadingInput, daily_hours: float = 8.0):
         )
         rul = rul_engine.update(reading_dict, predict_output=pred if ml_ready else None)
 
-        # Step 3 — Flatten confidence interval for Pydantic
         ci = rul.get("rul_confidence_interval_hours", {})
         sub_raw: Dict[str, Any] = rul.get("subsystem_breakdown", {})
         sub_out: Dict[str, SubsystemRULDetail] = {
