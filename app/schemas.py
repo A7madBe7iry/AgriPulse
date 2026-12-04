@@ -42,7 +42,7 @@ class PredictionOutput(BaseModel):
     pump_id: str
     timestamp: datetime
     mode: str
-    status: str  # INITIALIZING, NORMAL, WARNING, CRITICAL
+    status: str  
     health_index_pct: float
     risk_score: float
     smooth_risk_score: float
@@ -86,10 +86,7 @@ class WorkOrderResponse(BaseModel):
     llm_generated: bool
 
 
-# ---------------------------------------------------------------------------
-# Model 3 — RUL (Remaining Useful Life) API Schemas
-# Added without modifying any existing schema above.
-# ---------------------------------------------------------------------------
+
 
 class SubsystemRULDetail(BaseModel):
     name: str
@@ -109,7 +106,6 @@ class RULPredictionOutput(BaseModel):
     total_monitored_hours: float
     estimation_basis: str
 
-    # Core RUL metrics
     rul_hours: float
     rul_days: float
     rul_calendar_years: float
