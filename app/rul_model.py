@@ -55,8 +55,6 @@ class SubsystemSpec:
     standard_reference: str
 
 
-# Subsystem catalog derived from Handbook of Reliability Prediction (Table 10-1),
-# AMME FMEA-FTA RCM paper, ISO 10816-3, SKF/IEC/ANSI-HI limits, and docs/fmea/*.md.
 SUBSYSTEM_SPECS: Dict[str, SubsystemSpec] = {
     "bearing_de": SubsystemSpec(
         key="bearing_de",
@@ -121,7 +119,6 @@ SUBSYSTEM_SPECS: Dict[str, SubsystemSpec] = {
 }
 
 
-# Industrial nominal operating baselines & FMEA limits from docs and app/diagnostics.py
 INDUSTRIAL_NOMINALS: Dict[str, Dict[str, float]] = {
     "sensor_00": {"low": 1.1, "nominal": 1.8, "high": 2.5, "critical": 4.5},
     "sensor_04": {"low": 625.0, "nominal": 634.0, "high": 645.0, "critical": 580.0},
@@ -133,7 +130,6 @@ INDUSTRIAL_NOMINALS: Dict[str, Dict[str, float]] = {
 }
 
 
-# 12V DC Benchtop Prototype normal ranges from docs/Hardware_Team_Reference.md
 PROTOTYPE_DEFAULTS: Dict[str, Dict[str, float]] = {
     "sensor_00": {"low": 0.10, "nominal": 0.30, "high": 0.80},
     "sensor_04": {"low": 1800.0, "nominal": 2500.0, "high": 3200.0},
@@ -348,7 +344,6 @@ class MachineRULModel:
             if base is None or base <= 1e-6:
                 base = PROTOTYPE_DEFAULTS[sensor]["nominal"]
             ratio = value / base
-            # Combine relative ratio with Z-score sensitivity for miniature scales
             z_boost = max(0.0, z_val - 1.5) * 0.20
             return max(0.0, ratio + z_boost)
 
@@ -379,21 +374,19 @@ class MachineRULModel:
         r_05 = self._ratio_to_nominal("sensor_05", current["sensor_05"], mode, z_05)
         r_11 = self._ratio_to_nominal("sensor_11", current["sensor_11"], mode, z_11)
 
-        # 1. Bearing DE (L10 Vibration Fatigue: Life ~ (1 / Vibration)^3)
         vib_de_ratio = max(1.0, r_00 / 1.25 if mode == "industrial" else r_00 / 1.4)
         af_bearing_de = vib_de_ratio ** 3.0
         if z_00 > 2.0:
             af_bearing_de = max(af_bearing_de, 1.0 + min(15.0, z_00 - 1.5) ** 2.0)
         af_bearing_de = min(200.0, af_bearing_de)
 
-        # 2. Thrust Bearing & Lubrication (Arrhenius 10°C Thermal Rule + Axial Shock)
         temp_c = current["sensor_40"]
         if mode == "industrial":
-            excess_c = max(0.0, temp_c - INDUSTRIAL_NOMINALS["sensor_40"]["high"])  # > 65°C
+            excess_c = max(0.0, temp_c - INDUSTRIAL_NOMINALS["sensor_40"]["high"])  
             af_temp = 2.0 ** (excess_c / 10.0)
-            if temp_c >= 80.0:  # SKF Operating Limit exceeded
+            if temp_c >= 80.0: 
                 af_temp *= 2.5
-            if temp_c >= 85.0:  # FMEA Critical bearing temp
+            if temp_c >= 85.0:  
                 af_temp *= 2.0
         else:
             proto_base_t = self.prototype_baseline.get("sensor_40", PROTOTYPE_DEFAULTS["sensor_40"]["nominal"])
@@ -403,18 +396,15 @@ class MachineRULModel:
             af_temp = max(af_temp, 1.0 + min(20.0, z_40 - 1.0) * 2.5)
         af_thrust = min(250.0, af_temp * (1.0 + 0.25 * min(10.0, max(0.0, z_00 - 1.5))))
 
-        # 3. Flexible Coupling (Coupling Axial Vibration L10 + Foundation Looseness)
         vib_cpl_ratio = max(1.0, r_13 / 1.35 if mode == "industrial" else r_13 / 1.4)
         af_coupling = vib_cpl_ratio ** 3.0
         if z_13 > 2.0:
             af_coupling = max(af_coupling, 1.0 + min(15.0, z_13 - 1.2) ** 2.1)
         af_coupling = min(250.0, af_coupling)
         if z_00 > 2.5 and z_13 > 2.5 and z_04 < -1.0:
-            # Structural looseness multiplies coupling & bearing fatigue
             af_coupling = min(300.0, af_coupling * 1.8)
             af_bearing_de = min(300.0, af_bearing_de * 1.8)
 
-        # 4. Impeller & Hydraulics (Cavitation & Clogging)
         af_impeller = 1.0
         if mode == "industrial":
             drop_28 = max(0.0, (INDUSTRIAL_NOMINALS["sensor_28"]["low"] - current["sensor_28"]) / INDUSTRIAL_NOMINALS["sensor_28"]["nominal"])
@@ -424,27 +414,24 @@ class MachineRULModel:
         if drop_28 > 0.0:
             af_impeller += (drop_28 * 12.0) ** 2.0
         if z_28 < -2.0 and z_00 > 1.8:
-            # Hydraulic cavitation micro-jet pitting
+
             af_impeller = max(af_impeller, 15.0 + abs(z_28) * 5.0)
         if z_05 > 2.0 and (z_28 < -1.5 or z_04 < -1.5):
-            # Impeller binding / clogging
+
             af_impeller = max(af_impeller, 12.0 + z_05 * 4.0)
         if current.get("sensor_48") is not None and current["sensor_48"] < 0.0 and abs(current["sensor_48"]) > 0.4:
-            # Suction vacuum exceeds 0.4 bar limit from fmea_hydraulic_cavitation_and_clogging.md
+
             af_impeller *= 1.5
         af_impeller = min(200.0, af_impeller)
 
-        # 5. Mechanical Seal (Dry Running / Loss of Prime -> 60-90s critical burnout)
         af_seal = 1.0 + 0.15 * max(0.0, excess_c / 10.0)
         is_dry_running = (
             (z_05 <= -2.0 and z_40 >= 1.5)
             or (mode == "industrial" and current["sensor_05"] < 35.0 and current["sensor_40"] > 68.0)
         )
         if is_dry_running:
-            # Dry running destroys mechanical seal within ~60-90s -> extreme acceleration factor
             af_seal = 5000.0
 
-        # 6. Motor Stator Windings (I^2 Thermal Stress + Phase Imbalance)
         curr_stress = max(1.0, max(r_05, r_11) / 1.15)
         phase_asym = abs(z_05 - z_11)
         af_stator = curr_stress ** 2.2
@@ -461,7 +448,6 @@ class MachineRULModel:
             "motor_stator": af_stator,
         }
 
-        # Identify dominant failure mode & FMEA reference
         if stagnation_alerts:
             s_id = stagnation_alerts[0]["sensor_id"]
             return (
@@ -554,7 +540,6 @@ class MachineRULModel:
         and penalizes observability loss during sensor flatline/stagnation faults.
         """
         max_af = max(afs.values())
-        # Map acceleration factor smoothly to stress penalty: AF=1 -> 0%, AF=10 -> ~33%, AF=100 -> ~67%
         physics_penalty = min(95.0, 28.0 * math.log10(max(1.0, max_af)) * 1.15)
         physics_health = max(0.0, 100.0 - physics_penalty)
 
@@ -565,7 +550,6 @@ class MachineRULModel:
             health = physics_health
 
         if stagnation_alerts:
-            # Event-5 guard: never display 100% healthy when telemetry channels are dead/flatlined
             health = min(health, 45.0)
         return health
 
@@ -581,16 +565,14 @@ class MachineRULModel:
         short-term Time-to-Trip when health is actively dropping or ML risk is elevated.
         """
         if stagnation_alerts:
-            # Do not extrapolate artificial health-drop slope from instrumentation flatline
             return None
 
         if fault_code == "HYDRAULIC_DRY_RUNNING":
-            # Per fmea_dry_running_and_loss_of_prime.md: seal faces overheat within 60-90 seconds
-            return 0.03  # ~1.8 minutes
+            return 0.03  
 
         trip_health_floor = 25.0
         if health_index <= trip_health_floor:
-            return 0.10  # ~6 minutes (severe active distress beyond trip floor)
+            return 0.10  
 
         if len(self.health_history) < 5:
             return None
@@ -607,7 +589,7 @@ class MachineRULModel:
         if external_risk is not None and len(self.risk_history) >= 5:
             risk_slope = _linear_slope(self.risk_history[-self.smooth_window :])
             if external_risk >= self.critical_threshold:
-                # Already past critical cutoff (~46-70 min historical operational window)
+
                 horizons.append(0.75)
             elif external_risk >= self.warning_threshold and risk_slope > 1e-4:
                 mins_to_crit = (self.critical_threshold - external_risk) / risk_slope
@@ -624,9 +606,9 @@ class MachineRULModel:
             return "CRITICAL_IMMINENT", "Stop pump immediately / execute emergency LOTO maintenance."
         if rul_hours <= 48.0:
             return "CRITICAL_URGENT", "Schedule immediate corrective maintenance within current shift (< 48h)."
-        if rul_hours <= 336.0:  # 14 days
+        if rul_hours <= 336.0:  
             return "WARNING_PLAN_MAINTENANCE", "Generate maintenance work order and prepare spare parts within 14 days."
-        if rul_hours <= 2160.0:  # 90 days
+        if rul_hours <= 2160.0: 
             return "ADVISORY_MONITOR", "Continue condition monitoring; schedule preventive check at next service interval."
         return "HEALTHY_NORMAL", "Operating within nominal design life envelope."
 
@@ -654,7 +636,6 @@ class MachineRULModel:
         if len(self.buffer) > self.max_buffer_len:
             self.buffer.pop(0)
 
-        # Establish prototype self-calibrating baseline once warm-up buffer reaches readiness
         if mode == "prototype" and len(self.buffer) >= min(15, self.warmup_minutes) and not self.prototype_baseline:
             for s in self.sensors:
                 vals = [r[s] for r in self.buffer]
@@ -678,7 +659,6 @@ class MachineRULModel:
             if len(self.risk_history) > self.max_buffer_len:
                 self.risk_history.pop(0)
 
-        # Accumulate Miner's effective wear age for every subsystem
         alpha = 2.0 / (self.smooth_window + 1.0)
         for key, state in self.subsystems.items():
             af = afs[key]
@@ -696,9 +676,7 @@ class MachineRULModel:
             if len(self.health_history) > self.max_buffer_len:
                 self.health_history.pop(0)
 
-        # Series System Reliability via Weibull Competing-Risks Wear-Out Model:
-        # Solves sum_k (t / RUL_k)^(beta_k) = 1 so heterogeneous wear-out exponents remain
-        # strictly unit-consistent and avoid artificial exponential-model (beta=1) shrinkage.
+
         subsystem_ruls = {k: st.remaining_hours() for k, st in self.subsystems.items()}
         bottleneck_key = min(subsystem_ruls, key=lambda k: subsystem_ruls[k])
         wear_rul_hours = subsystem_ruls[bottleneck_key]
@@ -735,7 +713,6 @@ class MachineRULModel:
             estimated_rul_hours = min(wear_rul_hours, series_rul_hours)
             estimation_basis = "weibull_physics_informed_wear"
 
-        # Uncertainty interval (P10 conservative, P50 median, P90 optimistic)
         spread = 0.20 if buffer_ready else 0.35
         if stagnation_alerts:
             spread = 0.50
@@ -744,7 +721,6 @@ class MachineRULModel:
         rul_p10 = max(0.0, rul_p50 * (1.0 - spread))
         rul_p90 = max(rul_p50, rul_p50 * (1.0 + spread))
 
-        # Confidence score (0-1)
         confidence = 0.88 if buffer_ready else round(0.45 + 0.40 * (len(self.buffer) / max(1, self.warmup_minutes)), 2)
         if external_risk is not None:
             confidence = min(0.95, confidence + 0.05)
@@ -840,7 +816,6 @@ def _run_self_verification() -> None:
 
     base_time = datetime(2024, 3, 15, 10, 0, 0)
 
-    # Scenario 1: Normal Industrial Operation (realistic micro-jitter on all live sensors)
     m1 = MachineRULModel(pump_id="PUMP_NORMAL_01", mode="industrial", initial_operating_hours=1200.0)
     for i in range(65):
         res_normal = m1.update({
@@ -854,7 +829,6 @@ def _run_self_verification() -> None:
             "sensor_40": 55.0 + 0.1 * (i % 4),
         })
 
-    # Scenario 2: Event 6 Coupling Misalignment Ramp (with simulated ML /predict risk score)
     m2 = MachineRULModel(pump_id="PUMP_EVENT6_01", mode="industrial", initial_operating_hours=5000.0)
     for i in range(62):
         m2.update({
@@ -880,7 +854,6 @@ def _run_self_verification() -> None:
             predict_output={"smooth_risk_score": 0.10 + 0.30 * prog},
         )
 
-    # Scenario 3: Event 5 Sensor Flatline / Decoupling
     m3 = MachineRULModel(pump_id="PUMP_FLATLINE_01", mode="industrial")
     for i in range(62):
         m3.update({
@@ -897,7 +870,6 @@ def _run_self_verification() -> None:
             "sensor_11": 48.0, "sensor_13": 0.0, "sensor_28": 1055.0, "sensor_40": 35.0,
         })
 
-    # Scenario 4: 12V DC Prototype Benchtop Rig (hydraulic valve throttling)
     m4 = MachineRULModel(pump_id="PUMP_PROTO_12V", mode="prototype", initial_operating_hours=50.0)
     for i in range(62):
         m4.update({
@@ -918,7 +890,6 @@ def _run_self_verification() -> None:
             "sensor_40": 39.0 + 0.2 * (i % 2),
         })
 
-    # Scenario 5: Dry Running / Loss of Suction Prime
     m5 = MachineRULModel(pump_id="PUMP_DRYRUN_01", mode="industrial", initial_operating_hours=800.0)
     for i in range(62):
         m5.update({
