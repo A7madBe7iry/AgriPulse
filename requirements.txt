@@ -12,9 +12,3 @@ langchain>=0.2.14
 langchain-core>=0.2.33
 langchain-groq>=0.1.9
 pypdf>=4.2.0
-langchain-chroma
-langchain-huggingface
-langchain-community
-langchain-text-splitters
-sentence-transformers
-chromadb
