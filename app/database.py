@@ -37,24 +37,81 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 logger = logging.getLogger("agripulse.db")
 
 
+def _preferred_pg_scheme() -> str:
+    """Chooses installed PostgreSQL DBAPI driver compatible with SQLAlchemy 2.0 & 2.1+."""
+    try:
+        import psycopg  # noqa: F401
+        return "postgresql+psycopg://"
+    except ImportError:
+        pass
+    try:
+        import psycopg2  # noqa: F401
+        return "postgresql+psycopg2://"
+    except ImportError:
+        pass
+    return "postgresql+psycopg2://"
+
+
+def _sanitize_url(raw: str) -> str:
+    val = raw.strip().strip('"').strip("'")
+    # Ignore unresolved template placeholders such as ${{Postgres.DATABASE_URL}}
+    if not val or "${{" in val or "}}" in val:
+        return ""
+    if val.startswith("postgres://"):
+        val = "postgresql://" + val[len("postgres://") :]
+    if val.startswith("postgresql://"):
+        val = _preferred_pg_scheme() + val[len("postgresql://") :]
+    return val
+
+
 def _resolve_database_url() -> str:
-    raw = os.getenv("DATABASE_URL", "").strip()
-    if not raw:
-        return "sqlite:///./agripulse_local.db"
-    # Railway / Heroku occasionally emit postgres:// which SQLAlchemy 2.x rejects
-    if raw.startswith("postgres://"):
-        raw = "postgresql://" + raw[len("postgres://") :]
-    return raw
+    for env_key in ("DATABASE_URL", "DATABASE_PRIVATE_URL", "DATABASE_PUBLIC_URL", "POSTGRES_URL"):
+        cleaned = _sanitize_url(os.getenv(env_key, ""))
+        if cleaned:
+            return cleaned
+
+    # Fallback: build PostgreSQL URI from standard PG* environment variables if present
+    pg_host = os.getenv("PGHOST", "").strip()
+    pg_user = os.getenv("PGUSER", "").strip()
+    pg_pass = os.getenv("PGPASSWORD", "").strip()
+    pg_db = os.getenv("PGDATABASE", "").strip()
+    pg_port = os.getenv("PGPORT", "5432").strip() or "5432"
+    if pg_host and pg_user and pg_db and "${{" not in pg_host:
+        from urllib.parse import quote_plus
+
+        return f"{_preferred_pg_scheme()}{quote_plus(pg_user)}:{quote_plus(pg_pass)}@{pg_host}:{pg_port}/{pg_db}"
+
+    return "sqlite:///./agripulse_local.db"
 
 
 DATABASE_URL = _resolve_database_url()
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
+_DB_CONFIG_ERROR: Optional[str] = None
 
-_engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
-if IS_SQLITE:
-    _engine_kwargs["connect_args"] = {"check_same_thread": False}
 
-engine = create_engine(DATABASE_URL, **_engine_kwargs)
+def _build_engine():
+    global DATABASE_URL, IS_SQLITE, _DB_CONFIG_ERROR
+    kwargs: Dict[str, Any] = {"pool_pre_ping": True}
+    if IS_SQLITE:
+        kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["connect_args"] = {"connect_timeout": 5}
+
+    try:
+        return create_engine(DATABASE_URL, **kwargs)
+    except Exception as exc:
+        _DB_CONFIG_ERROR = f"Invalid DATABASE_URL ({exc}); falling back to local SQLite."
+        logger.error(_DB_CONFIG_ERROR)
+        DATABASE_URL = "sqlite:///./agripulse_local.db"
+        IS_SQLITE = True
+        return create_engine(
+            DATABASE_URL,
+            pool_pre_ping=True,
+            connect_args={"check_same_thread": False},
+        )
+
+
+engine = _build_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -205,9 +262,15 @@ def check_db_health() -> Dict[str, Any]:
         with SessionLocal() as db:
             db.execute(text("SELECT 1"))
             pumps_count = db.query(PumpAsset).count()
-        return {"connected": True, "backend": dialect, "persisted_pumps": pumps_count}
+        res: Dict[str, Any] = {"connected": True, "backend": dialect, "persisted_pumps": pumps_count}
+        if _DB_CONFIG_ERROR:
+            res["warning"] = _DB_CONFIG_ERROR
+        return res
     except Exception as exc:
-        return {"connected": False, "backend": dialect, "error": str(exc)}
+        res = {"connected": False, "backend": dialect, "error": str(exc)}
+        if _DB_CONFIG_ERROR:
+            res["warning"] = _DB_CONFIG_ERROR
+        return res
 
 
 def _ensure_pump_in_session(
