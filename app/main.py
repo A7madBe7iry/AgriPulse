@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from typing import Any, Dict
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -10,6 +11,16 @@ from app.schemas import (
     WorkOrderRequest, WorkOrderResponse
 )
 from app.engine import engine_registry
+from app.rul_model import rul_registry
+from app.database import (
+    init_db,
+    check_db_health,
+    hydrate_registries_from_db,
+    save_telemetry_and_inference,
+    save_work_order,
+    save_chat_log,
+)
+from app.db_router import router as db_router
 from app.config import MODEL_CONFIG, WARNING_THRESHOLD, CRITICAL_THRESHOLD
 from rag_engine import ask_ai_assistant, generate_work_order, get_groq_api_key, get_gemini_api_key
 
@@ -17,6 +28,9 @@ from rag_engine import ask_ai_assistant, generate_work_order, get_groq_api_key, 
 async def lifespan(app: FastAPI):
     print("=== AgriPulse Predictive Maintenance Service Starting ===")
     print(f"Operational Warning Threshold: {WARNING_THRESHOLD} | Critical Threshold: {CRITICAL_THRESHOLD}")
+    init_db()
+    hydrated = hydrate_registries_from_db(engine_registry, rul_registry)
+    print(f"Database ready | Hydrated pumps: {hydrated}")
     yield
     print("=== AgriPulse Predictive Maintenance Service Shutting Down ===")
 
@@ -32,7 +46,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -53,7 +67,8 @@ def health_check():
         "calibrated_thresholds": {
             "warning": WARNING_THRESHOLD,
             "critical": CRITICAL_THRESHOLD
-        }
+        },
+        "database": check_db_health(),
     }
 
 @app.post("/predict", response_model=PredictionOutput, tags=["Inference"])
@@ -66,6 +81,7 @@ def predict_pump_health(payload: SensorReadingInput):
         engine = engine_registry.get_or_create(payload.pump_id)
         reading_dict = payload.model_dump()
         result = engine.process_reading(reading_dict)
+        save_telemetry_and_inference(reading_dict, pred=result, endpoint_source="predict")
         return result
     except Exception as e:
         raise HTTPException(
@@ -84,10 +100,12 @@ def chat_with_assistant(payload: AIChatRequest):
             user_query=payload.user_query,
             sensor_diagnostics=payload.sensor_diagnostics
         )
+        model_name = "gemini" if get_gemini_api_key() else os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        save_chat_log(payload.pump_id, payload.user_query, response_text, model_used=model_name)
         return {
             "response": response_text,
             "timestamp": datetime.utcnow(),
-            "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+            "model": model_name
         }
     except Exception as e:
         raise HTTPException(
@@ -104,6 +122,7 @@ def create_work_order(payload: WorkOrderRequest):
     """
     try:
         wo = generate_work_order(payload.sensor_diagnostics)
+        save_work_order(wo)
         return wo
     except Exception as e:
         raise HTTPException(
@@ -117,8 +136,9 @@ def get_service_config():
     return MODEL_CONFIG
 
 
+
 from app.rul_model import rul_registry
-from app.schemas import RULPredictionOutput, SubsystemRULDetail  # noqa: F811 (re-import safe)
+from app.schemas import RULPredictionOutput, SubsystemRULDetail  
 
 @app.post("/rul", response_model=RULPredictionOutput, tags=["RUL"])
 def predict_rul(payload: SensorReadingInput, daily_hours: float = 8.0):
@@ -147,9 +167,10 @@ def predict_rul(payload: SensorReadingInput, daily_hours: float = 8.0):
             daily_operating_hours=float(daily_hours),
         )
         rul = rul_engine.update(reading_dict, predict_output=pred if ml_ready else None)
+        save_telemetry_and_inference(reading_dict, pred=pred, rul=rul, endpoint_source="rul")
 
         ci = rul.get("rul_confidence_interval_hours", {})
-        sub_raw: Dict[str, Any] = rul.get("subsystem_breakdown", {})
+        sub_raw: Dict[str, Any] = rul.get("subsystem_rul_breakdown") or rul.get("subsystem_breakdown") or {}
         sub_out: Dict[str, SubsystemRULDetail] = {
             k: SubsystemRULDetail(
                 name=v["name"],
@@ -198,3 +219,6 @@ def predict_rul(payload: SensorReadingInput, daily_hours: float = 8.0):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"RUL inference error: {str(exc)}",
         )
+
+
+app.include_router(db_router)
